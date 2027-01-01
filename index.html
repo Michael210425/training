@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Training">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Training</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111;color:#f2f2f2;font:17px -apple-system,Arial,sans-serif;
+ padding:calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 16px)}
+h1{font-size:24px}h2{font-size:19px;margin:22px 0 8px}
+button,.btn{font:600 18px -apple-system,Arial,sans-serif;border:0;border-radius:12px;padding:14px;width:100%;
+ margin:5px 0;background:#2f6fed;color:#fff;display:block;text-align:center}
+button.grau,.btn.grau{background:#333}
+button:disabled{opacity:.35}
+.card{background:#1d1d1d;border-radius:12px;padding:12px;margin:8px 0}
+.klein{color:#aaa;font-size:14px}
+video{width:100%;max-height:45vh;background:#000;border-radius:12px}
+#gross{font-size:72px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
+textarea{width:100%;background:#2a2a2a;color:#fff;border:0;border-radius:8px;padding:8px;font-size:16px}
+.reihe{display:flex;gap:10px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="start">
+ <h1>Trainingspl&auml;ne</h1>
+ <label class="btn">Plan importieren<input type="file" id="datei" multiple hidden></label>
+ <div class="klein">plan_xxx.json und alle zugeh&ouml;rigen Videos gemeinsam ausw&auml;hlen.</div>
+ <div id="resume"></div>
+ <div id="plaene"></div>
+ <h2>Ergebnisse</h2>
+ <div id="ergebnisse"></div>
+</div>
+
+<div id="player" hidden>
+ <div id="pos" class="klein"></div>
+ <h1 id="uname"></h1>
+ <video id="video" muted loop playsinline></video>
+ <div id="gross"></div>
+ <div id="beschr" class="klein"></div>
+ <button id="weiter">Weiter &#9654;</button>
+ <button id="pause" class="grau">Pause</button>
+ <button id="ende" class="grau">Training beenden</button>
+</div>
+
+<div id="summe" hidden>
+ <h1 id="stitel"></h1>
+ <div id="sgesamt" class="card"></div>
+ <button id="teilen">Ergebnisdatei teilen</button>
+ <div id="sliste"></div>
+ <button id="zurueck" class="grau">Zur &Uuml;bersicht</button>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let db, lauf=null, ticker=null, audio=null, lock=null, videoUrl=null, ergebnis=null;
+
+function openDB(){return new Promise((ok,no)=>{const r=indexedDB.open('training',1);
+ r.onupgradeneeded=()=>{r.result.createObjectStore('videos');r.result.createObjectStore('plaene',{keyPath:'nr'});
+  r.result.createObjectStore('ergebnisse',{keyPath:'id'})};
+ r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
+function tx(store,mode,fn){return new Promise((ok,no)=>{const t=db.transaction(store,mode),r=fn(t.objectStore(store));
+ t.oncomplete=()=>ok(r&&r.result);t.onerror=t.onabort=()=>no(t.error)})}
+const alle=s=>tx(s,'readonly',o=>o.getAll());
+
+function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+function zeige(id){for(const s of ['start','player','summe'])$(s).hidden=s!==id;scrollTo(0,0)}
+const fmt=sek=>{sek=Math.round(sek);return Math.floor(sek/60)+':'+String(sek%60).padStart(2,'0')};
+
+// ---------- Import und Übersicht ----------
+$('datei').onchange=async e=>{
+ const files=[...e.target.files];
+ try{
+  const plaene=[];
+  for(const f of files){
+   if(f.name.toLowerCase().endsWith('.json')){
+    const p=JSON.parse(await f.text());
+    if(p.format!==1||!p.bereiche)throw new Error(f.name+' ist kein Trainingsplan.');
+    plaene.push(p);
+   }else await tx('videos','readwrite',o=>o.put(f,f.name));
+  }
+  for(const p of plaene){
+   const vorhanden=await tx('videos','readonly',o=>o.getAllKeys());
+   const fehlt=[...new Set(schritte(p).map(s=>s.u.video))].filter(v=>!vorhanden.includes(v));
+   if(fehlt.length)alert('Plan '+p.nr+': Videos fehlen: '+fehlt.join(', '));
+   await tx('plaene','readwrite',o=>o.put(p));
+  }
+  if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
+ }catch(err){alert('Import fehlgeschlagen: '+err.message)}
+ e.target.value='';uebersicht();
+};
+
+async function uebersicht(){
+ zeige('start');
+ const P=$('plaene');P.textContent='';
+ for(const p of await alle('plaene')){
+  const c=el('div',null,'card');c.append(el('b','Plan '+p.nr+': '+p.name));
+  const b=el('button','Start');b.onclick=()=>starte(p);
+  const x=el('button','Plan löschen','grau');x.onclick=async()=>{if(confirm('Plan löschen?')){await tx('plaene','readwrite',o=>o.delete(p.nr));uebersicht()}};
+  c.append(b,x);P.append(c);
+ }
+ const E=$('ergebnisse');E.textContent='';
+ for(const r of (await alle('ergebnisse')).reverse()){
+  const b=el('button',r.datum+' · '+r.planName,'grau');b.onclick=()=>zusammenfassung(r);E.append(b);
+ }
+ const R=$('resume');R.textContent='';
+ const alt=lese();
+ if(alt){const b=el('button','Unterbrochenes Training fortsetzen: '+alt.plan.name);b.onclick=()=>fortsetzen(alt);R.append(b)}
+}
+
+// ---------- Ablauf ----------
+function schritte(plan){const s=[];
+ for(const b of plan.bereiche)b.abschnitte.forEach((a,ai)=>{
+  for(let r=1;r<=a.runden;r++)a.uebungen.forEach((u,ui)=>s.push({bereich:b.name,abschnitt:ai+1,runde:r,runden:a.runden,u,ui,n:a.uebungen.length}))});
+ return s}
+function lese(){try{return JSON.parse(localStorage.getItem('lauf'))}catch(e){return null}}
+function sichere(){if(!lauf)return;try{const z=zeiten();localStorage.setItem('lauf',JSON.stringify(
+ {plan:lauf.plan,i:lauf.i,log:lauf.log,datum:lauf.datum,netto:z.netto,brutto:z.brutto}))}catch(e){}}
+function vergiss(){try{localStorage.removeItem('lauf')}catch(e){}}
+
+function jetztText(){const d=new Date(),z=n=>String(n).padStart(2,'0');
+ return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate())+' '+z(d.getHours())+':'+z(d.getMinutes())+':'+z(d.getSeconds())}
+
+function vorbereiten(){
+ try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume()}catch(e){}
+ wach();
+}
+async function wach(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+function ton(){if(!audio)return;const o=audio.createOscillator(),g=audio.createGain();o.connect(g);g.connect(audio.destination);
+ o.frequency.value=880;g.gain.value=.4;o.start();o.stop(audio.currentTime+.4)}
+
+function starte(plan){
+ if(lese()&&!confirm('Das unterbrochene Training verwerfen?'))return;
+ vorbereiten();
+ lauf={plan,s:schritte(plan),i:0,log:[],datum:jetztText()};
+ zeige('player');schritt();ticker=setInterval(tick,100);
+}
+function fortsetzen(a){
+ vorbereiten();
+ lauf={plan:a.plan,s:schritte(a.plan),i:a.i,log:a.log,datum:a.datum};
+ zeige('player');schritt();
+ const jetzt=Date.now();
+ lauf.start=jetzt-a.brutto;lauf.pausiert=a.brutto-a.netto;
+ pausiere();tick();ticker=setInterval(tick,100);
+}
+
+async function schritt(){
+ const s=lauf.s[lauf.i];
+ lauf.start=Date.now();lauf.pausiert=0;lauf.pauseSeit=null;
+ $('pos').textContent=s.bereich+' · Abschnitt '+s.abschnitt+' · Durchlauf '+s.runde+'/'+s.runden+' · Übung '+(s.ui+1)+'/'+s.n;
+ $('uname').textContent=s.u.name;$('beschr').textContent=s.u.beschreibung||'';
+ $('weiter').hidden=s.u.art!=='wdh';$('weiter').disabled=false;$('pause').textContent='Pause';
+ tick();sichere();
+ const v=$('video'),idx=lauf.i;
+ v.pause();v.removeAttribute('src');v.load();
+ const blob=await tx('videos','readonly',o=>o.get(s.u.video));
+ if(!lauf||lauf.i!==idx)return;
+ if(videoUrl)URL.revokeObjectURL(videoUrl);
+ if(!blob){$('beschr').textContent='Video fehlt: '+s.u.video;return}
+ videoUrl=URL.createObjectURL(blob);v.src=videoUrl;
+ if(lauf.pauseSeit===null)v.play().catch(()=>{v.controls=true});
+}
+function zeiten(){const ende=lauf.pauseSeit!==null?lauf.pauseSeit:Date.now();
+ return {brutto:Date.now()-lauf.start,netto:ende-lauf.start-lauf.pausiert}}
+let letzteSicherung=0;
+function tick(){
+ if(!lauf)return;
+ const s=lauf.s[lauf.i],z=zeiten();
+ if(s.u.art==='zeit'){
+  const rest=s.u.wert*1000-z.netto;
+  $('gross').textContent=fmt(Math.ceil(Math.max(rest,0)/1000));
+  if(rest<=0&&lauf.pauseSeit===null){ton();naechste(s.u.wert*1000,z.brutto+rest);return}
+ }else $('gross').textContent=s.u.wert+' ×';
+ if(Date.now()-letzteSicherung>1000){letzteSicherung=Date.now();sichere()}
+}
+function protokolliere(netto,brutto){
+ const s=lauf.s[lauf.i];
+ lauf.log.push({bereich:s.bereich,abschnitt:s.abschnitt,runde:s.runde,nr:s.u.nr,name:s.u.name,
+  vorgabe:s.u.art==='zeit'?s.u.wert+' s':s.u.wert+' Wdh',netto:netto/1000,brutto:brutto/1000,kommentar:''});
+}
+function naechste(netto,brutto){
+ protokolliere(netto,brutto);lauf.i++;
+ if(lauf.i<lauf.s.length)schritt();else abschluss(false);
+}
+function pausiere(){
+ lauf.pauseSeit=Date.now();$('pause').textContent='▶ Weiter im Training';$('weiter').disabled=true;$('video').pause();sichere();
+}
+$('pause').onclick=()=>{
+ if(lauf.pauseSeit===null)return pausiere();
+ lauf.pausiert+=Date.now()-lauf.pauseSeit;lauf.pauseSeit=null;
+ $('pause').textContent='Pause';$('weiter').disabled=false;$('video').play().catch(()=>{});vorbereiten();
+};
+$('weiter').onclick=()=>{const z=zeiten();naechste(z.netto,z.brutto)};
+$('ende').onclick=()=>{if(!confirm('Training vorzeitig beenden?'))return;const z=zeiten();protokolliere(z.netto,z.brutto);abschluss(true)};
+document.addEventListener('visibilitychange',()=>{if(!lauf)return;
+ if(document.hidden){if(lauf.pauseSeit===null)pausiere()}else wach()});
+
+async function abschluss(abgebrochen){
+ clearInterval(ticker);$('video').pause();
+ const r={id:Date.now(),datum:lauf.datum,planNr:lauf.plan.nr,planName:lauf.plan.name,abgebrochen,log:lauf.log};
+ lauf=null;vergiss();if(lock)lock.release().catch(()=>{});
+ await tx('ergebnisse','readwrite',o=>o.put(r));zusammenfassung(r);
+}
+
+// ---------- Ergebnis ----------
+const summe=l=>l.reduce((a,x)=>({netto:a.netto+x.netto,brutto:a.brutto+x.brutto}),{netto:0,brutto:0});
+function abschnitte(r){const m=new Map();for(const x of r.log){const k=x.bereich+', Abschnitt '+x.abschnitt;if(!m.has(k))m.set(k,[]);m.get(k).push(x)}return m}
+const zt=t=>'netto '+fmt(t.netto)+' · brutto '+fmt(t.brutto);
+
+function zusammenfassung(r){
+ ergebnis=r;zeige('summe');
+ $('stitel').textContent='Plan '+r.planNr+': '+r.planName;
+ $('sgesamt').textContent=r.datum+(r.abgebrochen?' (vorzeitig beendet)':'')+' · Gesamt '+zt(summe(r.log));
+ const L=$('sliste');L.textContent='';
+ for(const [k,l] of abschnitte(r)){
+  L.append(el('h2',k),el('div',zt(summe(l)),'klein'));
+  for(const x of l){
+   const c=el('div',null,'card');
+   c.append(el('b',x.nr+' '+x.name),el('div','Durchlauf '+x.runde+' · '+x.vorgabe+' · '+zt(x),'klein'));
+   const t=el('textarea');t.placeholder='Kommentar';t.value=x.kommentar;
+   t.oninput=()=>{x.kommentar=t.value;tx('ergebnisse','readwrite',o=>o.put(r))};
+   c.append(t);L.append(c);
+  }
+ }
+}
+function csv(r){
+ const q=v=>{v=String(v);return /[;"\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+ const rows=[['Datum','Plan-Nr','Planname','Ebene','Bereich','Abschnitt','Durchlauf','Übungs-Nr','Übung','Vorgabe','Netto (s)','Brutto (s)','Kommentar']];
+ const kopf=[r.datum,r.planNr,r.planName],f=n=>n.toFixed(1);
+ for(const x of r.log)rows.push([...kopf,'Übung',x.bereich,x.abschnitt,x.runde,x.nr,x.name,x.vorgabe,f(x.netto),f(x.brutto),x.kommentar]);
+ for(const [,l] of abschnitte(r)){const t=summe(l);rows.push([...kopf,'Abschnitt',l[0].bereich,l[0].abschnitt,'','','','',f(t.netto),f(t.brutto),''])}
+ const t=summe(r.log);rows.push([...kopf,'Gesamt','','','','','',r.abgebrochen?'abgebrochen':'',f(t.netto),f(t.brutto),'']);
+ return '\ufeff'+rows.map(z=>z.map(q).join(';')).join('\r\n')+'\r\n';
+}
+$('teilen').onclick=async()=>{
+ const name='Ergebnis_Plan'+ergebnis.planNr+'_'+ergebnis.datum.replace(/:/g,'-').replace(' ','_')+'.csv';
+ const file=new File([csv(ergebnis)],name,{type:'text/csv'});
+ if(navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file]})}catch(e){}return}
+ const a=el('a');a.href=URL.createObjectURL(file);a.download=name;a.click();
+};
+$('zurueck').onclick=uebersicht;
+
+openDB().then(d=>{db=d;uebersicht()}).catch(e=>alert('Speicher nicht verfügbar: '+e.message));
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
